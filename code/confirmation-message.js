@@ -694,11 +694,16 @@ const BotEngine = (function () {
 
       // ---- flags ----
       is_wrong_number: false, is_emergency: false, is_noise: false, is_callback: false,
+      ready_to_book: false, confirmed_by_caller: false, rejected_by_caller: false, confirm_unclear: false,
       hint: null, notes: [],
     };
 
     // ---- 1. call classification (before anything else) ----
     if (detectAny(t, EMERGENCY)) { out.is_emergency = true; }
+    else if (askedField === 'confirm') {
+      // During verbal confirmation turn, "nahi / cancel / galat" is an explicit rejection of the booking,
+      // not a misdialed wrong number call. We skip wrong-number classification here.
+    }
     else if (detectAny(t, WRONG_NUMBER) && stripNoise(t).length > 2) { out.is_wrong_number = true; }
     else if (detectAny(t, CALLBACK_LATER)) { out.is_callback = true; }
     else if (isNoise(t)) { out.is_noise = true; }
@@ -780,7 +785,36 @@ const BotEngine = (function () {
     const prevMissingCount = parseInt(ctx.prev_missing_count, 10);
     out.progressed = out.missing.length < (isNaN(prevMissingCount) ? out.missing.length : prevMissingCount);
     out.all_collected = out.missing.length === 0;
-    out.status = out.all_collected ? 'Confirmed' : 'Incomplete';
+
+    // ---- 8. verbal confirmation handling ----
+    if (askedField === 'confirm') {
+      const conf = parseConfirmation(raw);
+      if (conf.isConfirmed) {
+        out.confirmed_by_caller = true;
+        out.ready_to_book = out.all_collected;
+        out.rejected_by_caller = false;
+        out.confirm_unclear = false;
+        out.status = 'Confirmed';
+      } else if (conf.isRejected) {
+        out.confirmed_by_caller = false;
+        out.ready_to_book = false;
+        out.rejected_by_caller = true;
+        out.confirm_unclear = false;
+        out.status = 'Cancelled';
+      } else {
+        out.confirmed_by_caller = false;
+        out.ready_to_book = false;
+        out.confirm_unclear = true;
+        out.status = 'Incomplete';
+      }
+    } else {
+      out.ready_to_book = false;
+      out.confirmed_by_caller = false;
+      out.rejected_by_caller = false;
+      out.confirm_unclear = false;
+      out.status = out.all_collected ? 'Confirmed' : 'Incomplete';
+    }
+
     out.completion = Math.round(((4 - out.missing.length) / 4) * 100);
     return finalize(out);
   }
@@ -799,38 +833,6 @@ const BotEngine = (function () {
   }
   function nameWasExplicitlyCleared(t) {
     return /naam nahi|नाम नहीं|naam galat|naam bhool/.test(t);
-  }
-
-  // ------------------------------------------------------- YES / NO intent
-  // Used for the confirmation read-back ("Sahi hai?"). The earliest word in the
-  // sentence wins, so "nahi theek hai" counts as NO and "haan sahi hai" as YES.
-  const CONFIRM_YES = [
-    'haan', 'haanji', 'hanji', 'yes', 'yeah', 'yep', 'ok', 'okay', 'theek', 'thik',
-    'sahi', 'bilkul', 'correct', 'right', 'confirm', 'pakka', 'जी हाँ', 'जी हां', 'हाँ', 'हां',
-    'ठीक', 'सही', 'बिल्कुल',
-  ];
-  const CONFIRM_NO = [
-    'nahi', 'nahin', 'na', 'nope', 'galat', 'wrong', 'cancel', 'radd', 'mat',
-    'नहीं', 'गलत', 'रद्द', 'मत',
-  ];
-
-  /** Returns 'yes' | 'no' | null for a confirmation answer. */
-  function detectConfirm(text) {
-    const t = normalize(text).toLowerCase();
-    if (!t) return null;
-    let best = null;
-    const consider = (list, verdict) => {
-      for (const w of list) {
-        const latin = /^[a-z]/.test(w);
-        const idx = latin
-          ? (new RegExp('(?:^|\\s)' + w + '(?:\\s|$|[,.;।])')).exec(t)?.index ?? -1
-          : t.indexOf(w);
-        if (idx !== -1 && (best === null || idx < best.idx)) best = { idx, verdict };
-      }
-    };
-    consider(CONFIRM_YES, 'yes');
-    consider(CONFIRM_NO, 'no');
-    return best ? best.verdict : null;
   }
 
   function computeMissing(out) {
@@ -866,6 +868,36 @@ const BotEngine = (function () {
     ],
   };
 
+  // ------------------------------------------------------- YES / NO intent
+  const CONFIRM_YES = [
+    'haan', 'haanji', 'hanji', 'yes', 'yeah', 'yep', 'ok', 'okay', 'theek', 'thik',
+    'sahi', 'bilkul', 'correct', 'right', 'confirm', 'pakka', 'जी हाँ', 'जी हां', 'हाँ', 'हां',
+    'ठीक', 'सही', 'बिल्कुल',
+  ];
+  const CONFIRM_NO = [
+    'nahi', 'nahin', 'na', 'nope', 'galat', 'wrong', 'cancel', 'radd', 'mat',
+    'नहीं', 'गलत', 'रद्द', 'मत',
+  ];
+
+  /** Returns 'yes' | 'no' | null for a confirmation answer. */
+  function detectConfirm(text) {
+    const t = normalize(text).toLowerCase();
+    if (!t) return null;
+    let best = null;
+    const consider = (list, verdict) => {
+      for (const w of list) {
+        const latin = /^[a-z]/.test(w);
+        const idx = latin
+          ? (new RegExp('(?:^|\\s)' + w + '(?:\\s|$|[,.;।])')).exec(t)?.index ?? -1
+          : t.indexOf(w);
+        if (idx !== -1 && (best === null || idx < best.idx)) best = { idx, verdict };
+      }
+    };
+    consider(CONFIRM_YES, 'yes');
+    consider(CONFIRM_NO, 'no');
+    return best ? best.verdict : null;
+  }
+
   const HINTS = {
     past_date: 'यह तारीख बीत चुकी है। कृपया आगे की तारीख बताइए। ',
     closed_day: 'उस दिन क्लिनिक बंद रहता है। कृपया कोई और दिन बताइए। ',
@@ -877,6 +909,493 @@ const BotEngine = (function () {
     already_booked: 'इसी समय के लिए आपकी अपॉइंटमेंट पहले से बुक है। ',
     doctor_off: 'डॉक्टर उस दिन उपलब्ध नहीं हैं। कृपया कोई और दिन बताइए। ',
   };
+
+  // ------------------------------------------------------------- CLINIC & SECURITY
+  const CLINIC_REGISTRY = {
+    '+16063570297': {
+      id: 'clinic-sharma-001',
+      name: 'Dr. Sharma Clinic',
+      doctorName: 'Dr. Sharma',
+      phone: '+16063570297',
+      openHour: 9,
+      closeHour: 21,
+      closedDays: [0], // 0 = Sunday
+      maxPerSlot: 2,
+    },
+  };
+
+  /**
+   * Resolve clinic from incoming Twilio 'To' number.
+   * Fails closed: returns null if the number is unknown or not mapped.
+   */
+  function resolveClinic(toNumber) {
+    if (!toNumber) return null;
+    const cleanNumber = String(toNumber).trim().replace(/[\s\-()]/g, '');
+    return CLINIC_REGISTRY[cleanNumber] || null;
+  }
+
+  function failClosedTwiml() {
+    return wrapTwiml(
+      say('क्षमा करें, यह नंबर किसी क्लिनिक से जुड़ा हुआ नहीं है। कृपया सही नंबर पर कॉल करें।') +
+      hangup()
+    );
+  }
+
+  /**
+   * Twilio signature validation (HMAC-SHA1).
+   * Verifies that the webhook request truly originated from Twilio.
+   */
+  function validateTwilioSignature(authToken, signature, url, params) {
+    if (!authToken || !signature || !url) return false;
+    try {
+      const crypto = typeof require !== 'undefined' ? require('crypto') : null;
+      if (!crypto) return false;
+      const sortedKeys = Object.keys(params || {}).sort();
+      let data = url;
+      for (const k of sortedKeys) {
+        data += k + (params[k] != null ? params[k] : '');
+      }
+      const expected = crypto
+        .createHmac('sha1', authToken)
+        .update(Buffer.from(data, 'utf-8'))
+        .digest('base64');
+      const sigBuf = Buffer.from(signature);
+      const expBuf = Buffer.from(expected);
+      if (sigBuf.length !== expBuf.length) return false;
+      return crypto.timingSafeEqual(sigBuf, expBuf);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------------------- AVAILABILITY & DUPLICATES
+  /**
+   * Checks doctor availability for a given date and time slot.
+   */
+  function checkDoctorAvailability(date, timeSlot, existingBookings, clinicConfig) {
+    clinicConfig = clinicConfig || CONFIG.clinic;
+    existingBookings = existingBookings || [];
+    const maxPerSlot = clinicConfig.maxPerSlot || 2;
+
+    const matching = existingBookings.filter(b => {
+      if (!b || b.status === 'Cancelled' || b.status === 'Wrong Number') return false;
+      return (b.date === date || b.date_iso === date) &&
+             (b.time_slot === timeSlot || b.time_slot_display === timeSlot);
+    });
+
+    if (matching.length >= maxPerSlot) {
+      return { available: false, hint: 'slot_full', count: matching.length };
+    }
+    return { available: true, count: matching.length };
+  }
+
+  /**
+   * Checks if the caller has already booked for the same date & time slot.
+   */
+  function checkDuplicateBooking(phone, date, timeSlot, existingBookings) {
+    if (!phone || !date || !timeSlot) return { isDuplicate: false };
+    existingBookings = existingBookings || [];
+    const normPhone = String(phone).replace(/[^\d+]/g, '');
+
+    const dup = existingBookings.find(b => {
+      if (!b || b.status === 'Cancelled') return false;
+      const bPhone = String(b.phone || b.patient_phone || '').replace(/[^\d+]/g, '');
+      const phoneMatch = bPhone && normPhone && (bPhone === normPhone || bPhone.endsWith(normPhone.slice(-10)));
+      const dateMatch = (b.date === date || b.date_iso === date);
+      const slotMatch = (b.time_slot === timeSlot || b.time_slot_display === timeSlot);
+      return phoneMatch && dateMatch && slotMatch;
+    });
+
+    if (dup) {
+      return { isDuplicate: true, hint: 'already_booked', existing: dup };
+    }
+    return { isDuplicate: false };
+  }
+
+  // ------------------------------------------------------------- CONFIRMATION FLOW
+  const CONFIRM_AFFIRMATIVE = [
+    'haan', 'han', 'ha', 'ji haan', 'theek hai', 'thik hai', 'yes', 'confirm', 'sahi hai', 'kar do',
+    'kijiye', 'booking kar do', 'book kar do', 'हाँ', 'जी हाँ', 'ठीक है', 'कन्फर्म', 'कर दीजिए',
+    'कन्फर्म कर दो', 'सही है', 'agree', 'ok', 'okay'
+  ];
+
+  const CONFIRM_NEGATIVE = [
+    'nahi', 'nahin', 'na', 'no', 'cancel', 'cancel karo', 'mat karo', 'band karo', 'nahi chahiye',
+    'galat hai', 'badalna hai', 'change karna', 'नहीं', 'रद्द करो', 'कैंसिल', 'मत करो', 'नहीं चाहिए'
+  ];
+
+  /**
+   * Parses patient response during the confirmation turn using word-boundary aware matching.
+   */
+  function parseConfirmation(transcript) {
+    const raw = normalize(transcript).toLowerCase();
+    const t = stripNoise(raw);
+    if (!t) return { isConfirmed: false, isRejected: false, isUnclear: true };
+
+    const verdict = detectConfirm(t);
+    if (verdict === 'no') {
+      return { isConfirmed: false, isRejected: true, isUnclear: false };
+    }
+    if (verdict === 'yes') {
+      return { isConfirmed: true, isRejected: false, isUnclear: false };
+    }
+
+    const matchesWord = (list) => {
+      return list.some(w => {
+        if (/^[a-z ]+$/.test(w)) {
+          return new RegExp(`(?:^|\\s)${w.replace(/ /g, '\\s+')}(?:\\s|$|[,.;।])`, 'i').test(t);
+        }
+        return t.includes(w);
+      });
+    };
+
+    if (matchesWord(CONFIRM_NEGATIVE)) {
+      return { isConfirmed: false, isRejected: true, isUnclear: false };
+    }
+    if (matchesWord(CONFIRM_AFFIRMATIVE)) {
+      return { isConfirmed: true, isRejected: false, isUnclear: false };
+    }
+    return { isConfirmed: false, isRejected: false, isUnclear: true };
+  }
+
+  function buildConfirmationQuestion(slots, clinicName) {
+    const name = slots.name || 'पेशेंट';
+    const date = slots.date_speech || slots.date || '';
+    const time = slots.time_slot_speech || slots.time_slot_display || slots.time_slot || '';
+    const reason = slots.reason || 'जाँच';
+    return `${name} जी, क्या आप ${date} को ${time} पर ${reason} के लिए अपॉइंटमेंट कन्फर्म करना चाहते हैं? कृपया 'हाँ' या 'ना' बोलें।`;
+  }
+
+  function buildBookingConfirmationTwiml(slots, clinicName) {
+    const name = (slots && slots.name) || 'Unknown';
+    const date = (slots && (slots.date_speech || slots.date)) || '';
+    const time = (slots && (slots.time_slot_speech || slots.time_slot_display || slots.time_slot)) || '';
+    const voice = name + ' जी, आपकी अपॉइंटमेंट ' + date + ' को ' + time +
+      ' के लिए बुक हो गई है। क्लिनिक पहुँचने से 10 मिनट पहले आ जाइए। धन्यवाद!';
+    return wrapTwiml(say(voice) + hangup());
+  }
+
+  function buildRejectionTwiml() {
+    return wrapTwiml(
+      say('आपकी अपॉइंटमेंट रद्द कर दी गई है। कोई बुकिंग नहीं की गई। धन्यवाद!') +
+      hangup()
+    );
+  }
+
+  function buildFailureTwiml(reason) {
+    return wrapTwiml(
+      say('क्षमा करें, तकनीकी समस्या के कारण अपॉइंटमेंट बुक नहीं हो पाई। कृपया थोड़ी देर बाद दोबारा कॉल करें। धन्यवाद!') +
+      hangup()
+    );
+  }
+
+  // ------------------------------------------------------------- BACKEND INTEGRATION (MERN - Phase 3D Contract)
+  /**
+   * Prepares the session initialization payload for POST /api/voice/session.
+   */
+  function buildVoiceSessionPayload(twilioContext) {
+    twilioContext = twilioContext || {};
+    return {
+      call_sid: twilioContext.CallSid || twilioContext.call_sid || null,
+      to: twilioContext.To || twilioContext.to || twilioContext.clinic_phone || null,
+      from: twilioContext.From || twilioContext.from || twilioContext.patient_phone || null,
+    };
+  }
+
+  /**
+   * Prepares the authoritative appointment payload for POST /api/voice/book.
+   * Never sends clinic ownership (clinic, clinic_id, clinicId) from the audio workflow;
+   * the backend resolves clinic ownership from the verified call_sid session.
+   */
+  function buildBackendAppointmentPayload(slots, twilioContext) {
+    slots = slots || {};
+    twilioContext = twilioContext || {};
+    const payload = {
+      call_sid: slots.call_sid || twilioContext.CallSid || null,
+      name: slots.name || null,
+      phone: slots.phone || twilioContext.From || null,
+      date: slots.date || null,
+      time_slot: slots.time_slot_display || slots.time_slot || null,
+      reason: slots.reason || 'General Checkup',
+    };
+    const docId = slots.doctorId || twilioContext.doctorId;
+    if (docId) {
+      payload.doctorId = String(docId).trim();
+    }
+    return payload;
+  }
+
+  /**
+   * Handles HTTP responses from POST /api/voice/session.
+   */
+  function handleSessionResponse(statusCode, body) {
+    body = body || {};
+    if (statusCode === 200 || statusCode === 201) {
+      return {
+        ok: true,
+        status: 'SessionReady',
+        session: body.session || body,
+        twiml: null,
+      };
+    }
+    if (statusCode === 404 || statusCode === 403 || statusCode === 409) {
+      return {
+        ok: false,
+        status: statusCode === 403 ? 'InactiveClinic' : statusCode === 409 ? 'AmbiguousClinic' : 'UnknownClinic',
+        error: body.error || 'Clinic resolution failed',
+        twiml: failClosedTwiml(),
+      };
+    }
+    if (statusCode === 401) {
+      return {
+        ok: false,
+        status: 'Unauthorized',
+        error: body.error || 'Unauthorized internal service request',
+        twiml: buildFailureTwiml('auth_failure'),
+      };
+    }
+    return {
+      ok: false,
+      status: 'BackendError',
+      error: body.error || 'Backend unavailable',
+      twiml: buildFailureTwiml('backend_unavailable'),
+    };
+  }
+
+  /**
+   * Handles HTTP responses from POST /api/voice/book atomically.
+   * Under NO condition is a failed response announced as confirmed.
+   */
+  function handleBackendResponse(statusCode, body, slots, opts) {
+    slots = slots || {};
+    body = body || {};
+    opts = opts || {};
+    const gatherUrl = opts.gatherUrl || slots.gather_url || '';
+
+    // 200 OK (idempotent retry) / 201 Created: Atomic booking success
+    if (statusCode === 200 || statusCode === 201) {
+      const appt = body.appointment || body;
+      const bookingId = appt._id || appt.id || body.bookingId || body.id || 'CONFIRMED';
+      const twiml = buildBookingConfirmationTwiml(slots, body.clinicName || body.doctorName);
+      return {
+        success: true,
+        idempotent: Boolean(body.idempotent),
+        status: 'Confirmed',
+        bookingId: bookingId,
+        appointment: appt,
+        twiml: twiml,
+        message: 'Appointment successfully created in backend',
+      };
+    }
+
+    // 409 Conflict: CallSid payload mismatch, Slot Full, or Duplicate Booking
+    if (statusCode === 409) {
+      const errMsg = String(body.message || body.error || '');
+      const isPayloadMismatch = body.code === 'IDEMPOTENCY_CONFLICT' || body.reason === 'call_sid_payload_mismatch' || /different appointment|different booking parameters|payload_mismatch/i.test(errMsg);
+      if (isPayloadMismatch) {
+        return {
+          success: false,
+          status: 'Conflict',
+          conflict: 'call_sid_payload_mismatch',
+          error: errMsg || 'CallSid has already been used for a different appointment booking',
+          twiml: buildFailureTwiml('conflict'),
+        };
+      }
+      const isSlotFull = body.code === 'SLOT_FULL' || body.code === 'CAPACITY_REACHED' || /slot.*full|already full|capacity/i.test(errMsg);
+      const isDuplicate = !isSlotFull && (body.code === 'DUPLICATE_BOOKING' || /duplicate|already exists|already booked/i.test(errMsg));
+      if (isDuplicate) {
+        return {
+          success: false,
+          status: 'Duplicate',
+          conflict: 'already_booked',
+          hint: 'already_booked',
+          twiml: wrapTwiml(say(HINTS.already_booked) + hangup()),
+        };
+      }
+      if (gatherUrl) {
+        const q = [
+          ['prev_name', slots.name || ''],
+          ['prev_date', slots.date || ''],
+          ['prev_time_slot', ''],
+          ['prev_time_slot_display', ''],
+          ['prev_reason', slots.reason || ''],
+          ['prev_booking_for', slots.booking_for || 'Self'],
+          ['prev_missing_count', '1'],
+          ['attempt', '1'],
+          ['asked_field', 'time_slot'],
+          ['call_sid', slots.call_sid || ''],
+        ].map(function (p) { return p[0] + '=' + encodeURIComponent(p[1]); }).join('&');
+        const reaskUrl = gatherUrl + (gatherUrl.indexOf('?') === -1 ? '?' : '&') + q;
+        return {
+          success: false,
+          status: 'SlotFull',
+          conflict: 'slot_full',
+          hint: 'slot_full',
+          twiml: wrapTwiml(gather(HINTS.slot_full + questionFor('time_slot', 1), reaskUrl) + say('कृपया बाद में कॉल करें।') + hangup()),
+        };
+      }
+      return {
+        success: false,
+        status: 'SlotFull',
+        conflict: 'slot_full',
+        hint: 'slot_full',
+        twiml: wrapTwiml(say(HINTS.slot_full) + hangup()),
+      };
+    }
+
+    // 400 Bad Request: Invalid session or validation error (ask caller to correct details)
+    if (statusCode === 400) {
+      const errMsg = String(body.error || body.message || '');
+      if (/session|call_sid/i.test(errMsg)) {
+        return {
+          success: false,
+          status: 'InvalidSession',
+          error: errMsg || 'Invalid or unverified call session',
+          twiml: buildFailureTwiml('invalid_session'),
+        };
+      }
+      if (gatherUrl) {
+        const q = [
+          ['prev_name', slots.name || ''],
+          ['prev_date', ''],
+          ['prev_time_slot', ''],
+          ['prev_time_slot_display', ''],
+          ['prev_reason', slots.reason || ''],
+          ['prev_booking_for', slots.booking_for || 'Self'],
+          ['prev_missing_count', '2'],
+          ['attempt', '1'],
+          ['asked_field', 'date'],
+          ['call_sid', slots.call_sid || ''],
+        ].map(function (p) { return p[0] + '=' + encodeURIComponent(p[1]); }).join('&');
+        const reaskUrl = gatherUrl + (gatherUrl.indexOf('?') === -1 ? '?' : '&') + q;
+        return {
+          success: false,
+          status: 'ValidationError',
+          error: errMsg || 'Invalid appointment details',
+          twiml: wrapTwiml(gather('क्षमा करें, आपकी जानकारी में कुछ गलती है। कृपया सही तारीख और समय बताइए।', reaskUrl) + say('कृपया बाद में कॉल करें।') + hangup()),
+        };
+      }
+      return {
+        success: false,
+        status: 'ValidationError',
+        error: errMsg || 'Invalid appointment details',
+        twiml: wrapTwiml(say('क्षमा करें, आपकी जानकारी में कुछ गलती है। कृपया सही तारीख और समय के साथ दोबारा कॉल करें। धन्यवाद!') + hangup()),
+      };
+    }
+
+    // 401 Unauthorized / 403 Forbidden: Auth, unverified session, or cross-clinic / inactive clinic failure
+    if (statusCode === 401 || statusCode === 403) {
+      const errMsg = String(body.error || body.message || '');
+      if (statusCode === 403 && (body.code === 'InvalidSession' || /session.*not verified|unverified.*session|invalid.*session/i.test(errMsg))) {
+        return {
+          success: false,
+          status: 'InvalidSession',
+          error: errMsg || 'Invalid or unverified call session',
+          twiml: buildFailureTwiml('invalid_session'),
+        };
+      }
+      return {
+        success: false,
+        status: 'Unauthorized',
+        error: body.error || 'tenant_or_auth_failure',
+        twiml: buildFailureTwiml('auth_failure'),
+      };
+    }
+
+    // 429 Too Many Requests: Rate limited
+    if (statusCode === 429) {
+      return {
+        success: false,
+        status: 'RateLimited',
+        error: 'rate_limited',
+        twiml: wrapTwiml(say('क्लिनिक में अभी बहुत कॉल्स आ रही हैं। कृपया थोड़ी देर बाद दोबारा कॉल करें। धन्यवाद!') + hangup()),
+      };
+    }
+
+    // 500 / 502 / 503 / 504 / Network Timeout
+    return {
+      success: false,
+      status: 'BackendError',
+      error: body.error || 'backend_unavailable',
+      twiml: buildFailureTwiml('backend_unavailable'),
+    };
+  }
+
+  /**
+   * Resolves clinic tenant from incoming Twilio To number.
+   * Enforces strict tenant isolation:
+   *   - Unknown, inactive, or ambiguous numbers fail closed.
+   *   - Never trusts clinic IDs from request bodies or URL parameters.
+   *   - Never falls back to an empty clinic filter.
+   */
+  function resolveTenantFromToNumber(toNumber, activeClinicsDb) {
+    if (!toNumber) {
+      return { resolved: false, reason: 'missing_to_number', clinic: null, twiml: failClosedTwiml() };
+    }
+    const clean = String(toNumber).trim().replace(/[\s\-()]/g, '');
+    if (!clean) {
+      return { resolved: false, reason: 'invalid_to_number', clinic: null, twiml: failClosedTwiml() };
+    }
+
+    const db = activeClinicsDb || CLINIC_REGISTRY;
+    let matches = [];
+    if (Array.isArray(db)) {
+      matches = db.filter(c => c && c.phone && c.phone.replace(/[\s\-()]/g, '') === clean && c.status !== 'inactive');
+    } else if (typeof db === 'object') {
+      if (db[clean] && db[clean].status !== 'inactive') {
+        matches = [db[clean]];
+      }
+    }
+
+    if (matches.length === 0) {
+      return { resolved: false, reason: 'unknown_clinic_number', clinic: null, twiml: failClosedTwiml() };
+    }
+    if (matches.length > 1) {
+      return { resolved: false, reason: 'ambiguous_clinic_number', clinic: null, twiml: failClosedTwiml() };
+    }
+
+    return { resolved: true, clinic: matches[0], twiml: null };
+  }
+
+  /**
+   * Executes session initialization via POST /api/voice/session with error catching.
+   */
+  async function executeVoiceSession({ twilioContext, sessionApi }) {
+    if (!sessionApi || typeof sessionApi !== 'function') {
+      return handleSessionResponse(503, { error: 'No session API configured' });
+    }
+    const payload = buildVoiceSessionPayload(twilioContext);
+    try {
+      const res = await sessionApi(payload);
+      const status = (res && res.status) || (res && res.statusCode) || (res && res.ok ? 201 : 500);
+      const data = (res && res.data) || res || {};
+      return handleSessionResponse(status, data);
+    } catch (err) {
+      const status = (err && err.status) || (err && err.statusCode) || (err && err.response && err.response.status) || 503;
+      const data = (err && err.response && err.response.data) || { error: err.message || 'Network error' };
+      return handleSessionResponse(status, data);
+    }
+  }
+
+  /**
+   * Executes atomic booking via backend client with error catching.
+   */
+  async function executeAtomicBooking({ slots, twilioContext, backendApi }) {
+    if (!backendApi || typeof backendApi !== 'function') {
+      return handleBackendResponse(500, { error: 'No backend API configured' }, slots);
+    }
+    const payload = buildBackendAppointmentPayload(slots, twilioContext);
+    try {
+      const res = await backendApi(payload);
+      const status = (res && res.status) || (res && res.statusCode) || (res && res.success ? 201 : 500);
+      const data = (res && res.data) || res || {};
+      return handleBackendResponse(status, data, slots);
+    } catch (err) {
+      const status = (err && err.status) || (err && err.statusCode) || (err && err.response && err.response.status) || 500;
+      const data = (err && err.response && err.response.data) || { error: err.message || 'Network error' };
+      return handleBackendResponse(status, data, slots);
+    }
+  }
 
   function questionFor(field, attempt) {
     const list = QUESTIONS[field] || ['कृपया अपना ' + field + ' बताइए।'];
@@ -910,6 +1429,17 @@ const BotEngine = (function () {
     fmtDate, fromEnDate, dayOfWeekFromDate, speechForDateValue, isoForDateValue, speechForSlot, finalize,
     detectConfirm, CONFIRM_YES, CONFIRM_NO,
     wrapTwiml, say, gather, hangup,
+    // Clinic & Security
+    CLINIC_REGISTRY, resolveClinic, failClosedTwiml, validateTwilioSignature,
+    // Availability & Duplicates
+    checkDoctorAvailability, checkDuplicateBooking,
+    // Confirmation & Safe failure
+    CONFIRM_AFFIRMATIVE, CONFIRM_NEGATIVE, parseConfirmation,
+    buildConfirmationQuestion, buildRejectionTwiml, buildFailureTwiml,
+    // Phase 3B / 3D Backend Integration & Atomic Booking
+    buildVoiceSessionPayload, handleSessionResponse, executeVoiceSession,
+    buildBookingConfirmationTwiml, buildBackendAppointmentPayload, handleBackendResponse,
+    resolveTenantFromToNumber, executeAtomicBooking,
   };
 })();
 
@@ -922,6 +1452,47 @@ const BotEngine = (function () {
 let __in = {};
 try { __in = $('Code in JavaScript').first().json; } catch (e) { __in = $input.first().json; }
 if (!__in || !__in.name) __in = Object.assign({}, $input.first().json, __in || {});
+
+// Inspect backend booking response if Book Appointment in Backend ran
+let __backendResp = null;
+try { __backendResp = $('Book Appointment in Backend').first().json; } catch (e) { __backendResp = null; }
+if (!__backendResp && $input.first().json && typeof $input.first().json.statusCode === 'number') {
+  __backendResp = $input.first().json;
+}
+if (__backendResp && typeof __backendResp.statusCode === 'number') {
+  const __handled = BotEngine.handleBackendResponse(
+    __backendResp.statusCode,
+    __backendResp.body || __backendResp,
+    __in,
+    { gatherUrl: __in.gather_url || '' }
+  );
+  if (!__handled.success) {
+    return [{ json: Object.assign({}, __in, {
+      twiml: __handled.twiml,
+      voice_confirmation: 'Appointment booking failed in backend',
+      booking_failed: true,
+      backend_error: true,
+      error: __handled.error || __handled.conflict || 'backend_error',
+      status: __handled.status || 'BackendError',
+      statusCode: __backendResp.statusCode,
+    }) }];
+  }
+  __in = Object.assign({}, __in, {
+    status: __handled.idempotent ? 'Confirmed (Existing)' : 'Confirmed',
+    appointment: __handled.appointment || null,
+    idempotent: !!__handled.idempotent,
+  });
+}
+
+// If backend appointment booking failed, NEVER announce success!
+if (__in.backend_error || __in.error || __in.status === 'BackendError' || __in.status === 'SlotFull' || __in.status === 'Duplicate' || __in.booking_failed) {
+  const __failTwiml = __in.twiml || BotEngine.buildFailureTwiml(__in.error || 'backend_error');
+  return [{ json: Object.assign({}, __in, {
+    twiml: __failTwiml,
+    voice_confirmation: 'Appointment booking failed in backend',
+    booking_failed: true,
+  }) }];
+}
 
 const RELATION_HINDI = {
   Mother: 'माँ के लिए', Father: 'पापा के लिए', Daughter: 'बेटी के लिए', Son: 'बेटे के लिए',

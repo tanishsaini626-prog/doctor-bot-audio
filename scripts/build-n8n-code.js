@@ -115,6 +115,7 @@ function __gatherUrl(field, nextAttempt, slots) {
     ['prev_missing_count', String((slots.missing || []).length)],
     ['attempt', String(nextAttempt)],
     ['asked_field', field || ''],
+    ['call_sid', slots.call_sid || __in.call_sid || ''],
   ].map(function (pair) { return pair[0] + '=' + encodeURIComponent(pair[1]); }).join('&');
 
   return base + (base.indexOf('?') === -1 ? '?' : '&') + q;
@@ -148,30 +149,70 @@ if (__in.is_callback) {
     { status: 'Callback', gave_up: false }       // do not save a row either
   ) }];
 }
-
-/* ---- 2. nothing left to ask (defensive) ---- */
-const __field = BotEngine.nextField(__in.missing);
-if (!__field) {
-  return [{ json: Object.assign({}, __in, {
-    twiml: BotEngine.wrapTwiml(BotEngine.say('Dhanyavaad! Aapki jaankari mil gayi hai.') + BotEngine.hangup()),
-    gave_up: true,
-  }) }];
-}
-
-/* ---- 3. too many tries without progress -> give up, save Incomplete ---- */
-if (__nextAttempt > __max) {
+if (__in.rejected_by_caller) {
   return [{ json: __endCall(
-    'Kshama karein, main samajh nahi paaya. Aap thodi der baad dobara call karein. Dhanyavaad!',
-    { status: 'Incomplete' }
+    'आपकी अपॉइंटमेंट रद्द कर दी गई है। कोई बुकिंग नहीं की गई। धन्यवाद!',
+    { status: 'Cancelled' }
   ) }];
 }
 
-/* ---- 4. ask the next question ---- */
-let question = BotEngine.questionFor(__field, __nextAttempt);
-if (__in.hint && BotEngine.HINTS[__in.hint]) question = BotEngine.HINTS[__in.hint] + question;
-if (__in.is_noise) question = 'क्षमा करें, मुझे कुछ सुनाई नहीं दिया। ' + question;
+/* ---- 2. missing slots remain: ask next missing slot ---- */
+const __field = BotEngine.nextField(__in.missing);
+if (__field) {
+  if (__nextAttempt > __max) {
+    return [{ json: __endCall(
+      'Kshama karein, main samajh nahi paaya. Aap thodi der baad dobara call karein. Dhanyavaad!',
+      { status: 'Incomplete' }
+    ) }];
+  }
 
-const __url = __gatherUrl(__field, __nextAttempt, __in);
+  let question = BotEngine.questionFor(__field, __nextAttempt);
+  if (__in.hint && BotEngine.HINTS[__in.hint]) question = BotEngine.HINTS[__in.hint] + question;
+  if (__in.is_noise) question = 'क्षमा करें, मुझे कुछ सुनाई नहीं दिया। ' + question;
+
+  const __url = __gatherUrl(__field, __nextAttempt, __in);
+  const __twiml = BotEngine.wrapTwiml(
+    BotEngine.gather(question, __url) +
+    BotEngine.say('Kripya baad mein call karein.')
+  );
+
+  return [{ json: Object.assign({}, __in, {
+    twiml: __twiml,
+    question_asked: question,
+    asked_field: __field,
+    attempt: __nextAttempt,
+    gave_up: false,
+    end_call: false,
+  }) }];
+}
+
+/* ---- 3. all slots collected: verbal confirmation read-back turn ---- */
+if (__in.confirm_unclear) {
+  if (__nextAttempt > __max) {
+    return [{ json: __endCall(
+      'Kshama karein, main samajh nahi paaya. Aap thodi der baad dobara call karein. Dhanyavaad!',
+      { status: 'Incomplete' }
+    ) }];
+  }
+  let question = 'क्षमा करें, मुझे समझ नहीं आया। ' + BotEngine.buildConfirmationQuestion(__in);
+  const __url = __gatherUrl('confirm', __nextAttempt, __in);
+  const __twiml = BotEngine.wrapTwiml(
+    BotEngine.gather(question, __url) +
+    BotEngine.say('Kripya baad mein call karein.')
+  );
+  return [{ json: Object.assign({}, __in, {
+    twiml: __twiml,
+    question_asked: question,
+    asked_field: 'confirm',
+    attempt: __nextAttempt,
+    gave_up: false,
+    end_call: false,
+  }) }];
+}
+
+// First time all details are collected: ask caller to confirm or reject
+let question = BotEngine.buildConfirmationQuestion(__in);
+const __url = __gatherUrl('confirm', 1, __in);
 const __twiml = BotEngine.wrapTwiml(
   BotEngine.gather(question, __url) +
   BotEngine.say('Kripya baad mein call karein.')
@@ -180,8 +221,8 @@ const __twiml = BotEngine.wrapTwiml(
 return [{ json: Object.assign({}, __in, {
   twiml: __twiml,
   question_asked: question,
-  asked_field: __field,
-  attempt: __nextAttempt,
+  asked_field: 'confirm',
+  attempt: 1,
   gave_up: false,
   end_call: false,
 }) }];
@@ -205,6 +246,47 @@ const CONFIRMATION = `${BANNER('Code in JavaScript2 / confirmation')}
 let __in = {};
 try { __in = $('Code in JavaScript').first().json; } catch (e) { __in = $input.first().json; }
 if (!__in || !__in.name) __in = Object.assign({}, $input.first().json, __in || {});
+
+// Inspect backend booking response if Book Appointment in Backend ran
+let __backendResp = null;
+try { __backendResp = $('Book Appointment in Backend').first().json; } catch (e) { __backendResp = null; }
+if (!__backendResp && $input.first().json && typeof $input.first().json.statusCode === 'number') {
+  __backendResp = $input.first().json;
+}
+if (__backendResp && typeof __backendResp.statusCode === 'number') {
+  const __handled = BotEngine.handleBackendResponse(
+    __backendResp.statusCode,
+    __backendResp.body || __backendResp,
+    __in,
+    { gatherUrl: __in.gather_url || '' }
+  );
+  if (!__handled.success) {
+    return [{ json: Object.assign({}, __in, {
+      twiml: __handled.twiml,
+      voice_confirmation: 'Appointment booking failed in backend',
+      booking_failed: true,
+      backend_error: true,
+      error: __handled.error || __handled.conflict || 'backend_error',
+      status: __handled.status || 'BackendError',
+      statusCode: __backendResp.statusCode,
+    }) }];
+  }
+  __in = Object.assign({}, __in, {
+    status: __handled.idempotent ? 'Confirmed (Existing)' : 'Confirmed',
+    appointment: __handled.appointment || null,
+    idempotent: !!__handled.idempotent,
+  });
+}
+
+// If backend appointment booking failed, NEVER announce success!
+if (__in.backend_error || __in.error || __in.status === 'BackendError' || __in.status === 'SlotFull' || __in.status === 'Duplicate' || __in.booking_failed) {
+  const __failTwiml = __in.twiml || BotEngine.buildFailureTwiml(__in.error || 'backend_error');
+  return [{ json: Object.assign({}, __in, {
+    twiml: __failTwiml,
+    voice_confirmation: 'Appointment booking failed in backend',
+    booking_failed: true,
+  }) }];
+}
 
 const RELATION_HINDI = ${RELATION_HINDI};
 
@@ -261,10 +343,15 @@ const CODE_KEY = {
 
 /** Extra parameters we want in the "Edit Fields" node. */
 const EXTRA_SET_FIELDS = [
+  { name: 'patient_phone', value: '={{ $json.body.From || $json.query.patient_phone || $json.body.patient_phone || "" }}' },
+  { name: 'call_sid', value: '={{ $json.body.CallSid || $json.query.call_sid || $json.body.call_sid || "" }}' },
+  { name: 'attempt', value: '={{ $json.query.attempt || $json.body.attempt || "0" }}' },
   { name: 'asked_field', value: '={{ $json.query.asked_field || $json.body.asked_field || "" }}' },
   { name: 'prev_missing_count', value: '={{ $json.query.prev_missing_count || $json.body.prev_missing_count || "" }}' },
   { name: 'prev_time_slot_display', value: '={{ $json.query.prev_time_slot_display || $json.body.prev_time_slot_display || "" }}' },
   { name: 'gather_url', value: '={{ $json.query.gather_url || $json.body.gather_url || "" }}' },
+  { name: 'clinic_phone', value: '={{ $json.body.To || $json.query.clinic_phone || "" }}' },
+  { name: 'internal_service_key', value: '={{ $json.headers["x-internal-service-key"] || $json.body.internal_key || $json.query.internal_key || "" }}' },
 ];
 
 function patchWorkflow(relPath) {
@@ -282,12 +369,15 @@ function patchWorkflow(relPath) {
       continue;
     }
 
-    // 2. Edit Fields: add the new bookkeeping fields once
+    // 2. Edit Fields: add or update the bookkeeping fields
     if (node.name === 'Edit Fields' && node.type === 'n8n-nodes-base.set') {
       const list = node.parameters.assignments.assignments;
       for (const extra of EXTRA_SET_FIELDS) {
-        if (!list.some(a => a.name === extra.name)) {
+        const existing = list.find(a => a.name === extra.name);
+        if (!existing) {
           list.push({ id: extra.name, name: extra.name, value: extra.value, type: 'string' });
+        } else {
+          existing.value = extra.value;
         }
       }
       touched++;
@@ -303,6 +393,22 @@ function patchWorkflow(relPath) {
           leftValue: '={{ $json.final_transcript }}',
           rightValue: '',
           operator: { type: 'string', operation: 'notEmpty', singleValue: true },
+        }],
+        combinator: 'and',
+      };
+      touched++;
+      continue;
+    }
+
+    // 3b. If1: gate backend booking strictly on verbal confirmation (ready_to_book === true)
+    if (node.name === 'If1' && node.type === 'n8n-nodes-base.if') {
+      node.parameters.conditions = {
+        options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 3 },
+        conditions: [{
+          id: 'ready-to-book-gate',
+          leftValue: '={{ Boolean($json.ready_to_book) }}',
+          rightValue: true,
+          operator: { type: 'boolean', operation: 'true', singleValue: true },
         }],
         combinator: 'and',
       };
@@ -327,6 +433,145 @@ function patchWorkflow(relPath) {
       touched++;
       continue;
     }
+
+    // 6. Respond to Webhook1: ensure proper XML response body
+    if (node.name === 'Respond to Webhook1' && node.type === 'n8n-nodes-base.respondToWebhook') {
+      node.parameters.respondWith = 'text';
+      node.parameters.responseBody = "={{ $json.twiml || $('Code in JavaScript1').first().json.twiml }}";
+      touched++;
+      continue;
+    }
+
+    // 6b. WhatsApp HTTP Request: ensure neverError is enabled so notification issues never crash the voice turn
+    if (node.name === 'HTTP Request' && node.type === 'n8n-nodes-base.httpRequest') {
+      node.parameters.options = Object.assign({}, node.parameters.options || {}, {
+        response: { response: { neverError: true } },
+      });
+      touched++;
+      continue;
+    }
+  }
+
+  // 7. Ensure If2 false output connects to Respond to Webhook1 (so missing-slot questions return TwiML)
+  if (wf.connections && wf.connections['If2']) {
+    if (!wf.connections['If2'].main[1] || wf.connections['If2'].main[1].length === 0) {
+      wf.connections['If2'].main[1] = [
+        { node: 'Respond to Webhook1', type: 'main', index: 0 }
+      ];
+      touched++;
+    }
+  }
+
+  // 8. Ensure Book Appointment in Backend HTTP Request node exists and is wired before Code in JavaScript2
+  const bookingNodeSpec = {
+    parameters: {
+      method: 'POST',
+      url: "={{ ($env.MEDIBOT_BACKEND_URL || 'http://localhost:5000') + '/api/voice/book' }}",
+      sendHeaders: true,
+      headerParameters: {
+        parameters: [
+          {
+            name: 'X-Internal-Service-Key',
+            value: "={{ $('Edit Fields').first().json.internal_service_key || $env.INTERNAL_SERVICE_KEY || '' }}",
+          },
+        ],
+      },
+      sendBody: true,
+      specifyBody: 'json',
+      jsonBody: "={{ JSON.stringify({ call_sid: $json.call_sid || '', name: $json.name || '', phone: $json.phone || '', date: $json.date || '', time_slot: $json.time_slot_display || $json.time_slot || '', reason: $json.reason || '' }) }}",
+      options: {
+        timeout: 8000,
+        response: {
+          response: {
+            fullResponse: true,
+            neverError: true,
+          },
+        },
+      },
+    },
+    type: 'n8n-nodes-base.httpRequest',
+    typeVersion: 4.4,
+    position: [1300, 120],
+    id: 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e',
+    name: 'Book Appointment in Backend',
+  };
+  const existingBookIdx = (wf.nodes || []).findIndex(n => n.name === 'Book Appointment in Backend');
+  if (existingBookIdx === -1) {
+    wf.nodes.push(bookingNodeSpec);
+  } else {
+    wf.nodes[existingBookIdx].parameters = bookingNodeSpec.parameters;
+  }
+  touched++;
+
+  // 9. Gate clinic notification (HTTP Request) and optional Google Sheets logging on If Booking Confirmed
+  const ifBookedSpec = {
+    parameters: {
+      conditions: {
+        options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 3 },
+        conditions: [
+          {
+            id: 'booking-confirmed-gate',
+            leftValue: '={{ !$json.booking_failed && !$json.backend_error }}',
+            rightValue: true,
+            operator: { type: 'boolean', operation: 'true', singleValue: true },
+          },
+        ],
+        combinator: 'and',
+      },
+      options: {},
+    },
+    type: 'n8n-nodes-base.if',
+    typeVersion: 2.3,
+    position: [1640, 120],
+    id: 'e5f6a7b8-c9d0-4e1f-8a2b-3c4d5e6f7a8b',
+    name: 'If Booking Confirmed',
+  };
+  const existingIfBookedIdx = (wf.nodes || []).findIndex(n => n.name === 'If Booking Confirmed');
+  if (existingIfBookedIdx === -1) {
+    wf.nodes.push(ifBookedSpec);
+  } else {
+    wf.nodes[existingIfBookedIdx].parameters = ifBookedSpec.parameters;
+  }
+  touched++;
+
+  // Step 3 & 4: Disable duplicate WhatsApp node and dead Google Sheets nodes
+  for (const n of (wf.nodes || [])) {
+    if (n.name === 'HTTP Request') {
+      n.disabled = true;
+      if (n.parameters) {
+        n.parameters.url = '={{ ($env.MEDIBOT_BACKEND_URL || "http://localhost:5000") + "/api/voice/notify-noop" }}';
+      }
+    }
+    if (n.name === 'Append row in sheet' || n.name === 'Append row in sheet1') {
+      n.disabled = true;
+    }
+  }
+
+  if (wf.connections && wf.connections['If1'] && Array.isArray(wf.connections['If1'].main)) {
+    wf.connections['If1'].main[0] = [
+      { node: 'Book Appointment in Backend', type: 'main', index: 0 },
+    ];
+    wf.connections['Book Appointment in Backend'] = {
+      main: [[{ node: 'Code in JavaScript2', type: 'main', index: 0 }]],
+    };
+    wf.connections['Code in JavaScript2'] = {
+      main: [[{ node: 'If Booking Confirmed', type: 'main', index: 0 }]],
+    };
+    const confirmedTargets = [{ node: 'HTTP Request', type: 'main', index: 0 }];
+    if ((wf.nodes || []).some(n => n.name === 'Append row in sheet')) {
+      confirmedTargets.push({ node: 'Append row in sheet', type: 'main', index: 0 });
+    }
+    wf.connections['If Booking Confirmed'] = {
+      main: [
+        confirmedTargets,
+        [{ node: 'Edit Fields1', type: 'main', index: 0 }],
+      ],
+    };
+    // Detach Append row in sheet -> Code in JavaScript2 loop if present
+    if (wf.connections['Append row in sheet']) {
+      wf.connections['Append row in sheet'] = { main: [[]] };
+    }
+    touched++;
   }
 
   // 6. every hardcoded host becomes the n8n Cloud host (no more dead ngrok URL)

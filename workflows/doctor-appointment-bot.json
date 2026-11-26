@@ -4,7 +4,31 @@
     {
       "parameters": {
         "respondWith": "text",
-        "responseBody": "=<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Gather input=\"speech\" language=\"hi-IN\" speechTimeout=\"6\" speechModel=\"phone_call\" enhanced=\"true\" actionOnEmptyResult=\"true\" action=\"https://tannish13.app.n8n.cloud/webhook/gather\" method=\"POST\"><Play>{{ $json.audioUrl }}</Play></Gather><Say language=\"hi-IN\">क्षमा करें, मुझे आपकी बात सुनाई नहीं दी। कृपया दोबारा कॉल करें।</Say></Response>",
+        "responseBody": "=<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Gather input=\"speech\" language=\"hi-IN\" speechTimeout=\"auto\" actionOnEmptyResult=\"true\" action=\"={{ ($('Webhook').first().json.body.gather_url || $('Webhook').first().json.query.gather_url || (($env.MEDIBOT_BACKEND_URL || 'http://localhost:5000') + '/webhook/gather')) + '?call_sid=' + encodeURIComponent($('Webhook').first().json.body.CallSid || $('Webhook').first().json.body.call_sid || '') }}\" method=\"POST\"><Say language=\"hi-IN\">नमस्ते! मैं डॉ. शर्मा के क्लिनिक से बोल रही हूँ। अपॉइंटमेंट बुक करने के लिए कृपया अपना नाम बताइए।</Say></Gather><Say language=\"hi-IN\">क्षमा करें, मुझे आपकी बात सुनाई नहीं दी। कृपया दोबारा कॉल करें।</Say></Response>",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/xml"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        880,
+        0
+      ],
+      "id": "437c1c9c-4a0a-4e2a-ba62-a47a8284a67c",
+      "name": "Respond to Webhook"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say language=\"hi-IN\">क्षमा करें, यह क्लिनिक नंबर अभी उपलब्ध नहीं है। कृपया सही क्लिनिक नंबर पर कॉल करें।</Say><Hangup/></Response>",
         "options": {
           "responseHeaders": {
             "entries": [
@@ -20,10 +44,79 @@
       "typeVersion": 1.5,
       "position": [
         560,
+        220
+      ],
+      "id": "f1a2b3c4-d5e6-4f7a-8b9c-0d1e2f3a4b5c",
+      "name": "Respond Session Error"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.MEDIBOT_BACKEND_URL || 'http://localhost:5000') + '/api/voice/session' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Internal-Service-Key",
+              "value": "={{ $env.INTERNAL_SERVICE_KEY || '' }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ call_sid: $json.body.CallSid || $json.body.call_sid || '', to: $json.body.To || $json.body.to || '', from: $json.body.From || $json.body.from || '' }) }}",
+        "options": {
+          "timeout": 8000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        180,
         0
       ],
-      "id": "437c1c9c-4a0a-4e2a-ba62-a47a8284a67c",
-      "name": "Respond to Webhook"
+      "id": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+      "name": "Create Voice Session"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "session-verified-cond",
+              "leftValue": "={{ ($json.statusCode === 200 || $json.statusCode === 201) && Boolean($json.body && $json.body.ok) && (!$env.INTERNAL_SERVICE_KEY || $('Webhook').first().json.headers['x-internal-service-key'] === $env.INTERNAL_SERVICE_KEY || $('Webhook').first().json.body.internal_key === $env.INTERNAL_SERVICE_KEY) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        360,
+        0
+      ],
+      "id": "d2e3f4a5-b6c7-4d8e-9f0a-1b2c3d4e5f6a",
+      "name": "Check Voice Session"
     },
     {
       "parameters": {
@@ -43,21 +136,12 @@
       "webhookId": "540ec43a-b1c6-4a7b-af42-e32a5b950f9d"
     },
     {
+      "disabled": true,
       "parameters": {
         "method": "POST",
-        "url": "https://api.sarvam.ai/text-to-speech",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-                  "name": "api-subscription-key",
-                  "value": "PASTE_YOUR_SARVAM_API_KEY"
-            }
-          ]
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "{\n  \"inputs\": [\"Namaste! Main Dr. Sharma ke clinic ki taraf se bol rahi hoon. Aapki appointment book karne ke liye apna naam batayein.\"],\n  \"target_language_code\": \"hi-IN\",\n  \"speaker\": \"anushka\",\n  \"pitch\": 0,\n  \"pace\": 1.0,\n  \"loudness\": 1.5,\n  \"speech_sample_rate\": 8000,\n  \"enable_preprocessing\": true,\n  \"model\": \"bulbul:v2\"\n}",
+        "url": "={{ ($env.MEDIBOT_BACKEND_URL || 'http://localhost:5000') + '/api/voice/tts-noop' }}",
+        "sendHeaders": false,
+        "sendBody": false,
         "options": {}
       },
       "type": "n8n-nodes-base.httpRequest",
@@ -70,8 +154,9 @@
       "name": "HTTP Request"
     },
     {
+      "disabled": true,
       "parameters": {
-        "jsCode": "const base64Audio = $('HTTP Request').first().json.audios[0];\n\nconst token = 'PASTE_YOUR_GITHUB_TOKEN_HERE';\nconst username = 'tanishsaini626-prog';\nconst repo = 'doctor-bot-audio';\nconst filename = 'greeting.wav';\n\n// First check if file exists to get SHA\nlet sha = undefined;\ntry {\n  const checkFile = await this.helpers.httpRequest({\n    method: 'GET',\n    url: `https://api.github.com/repos/${username}/${repo}/contents/${filename}`,\n    headers: {\n      'Authorization': `token ${token}`,\n      'User-Agent': 'n8n'\n    }\n  });\n  sha = checkFile.sha;\n} catch(e) {\n  // File doesn't exist yet, sha stays undefined\n}\n\nconst body = {\n  message: 'Update audio',\n  content: base64Audio\n};\nif (sha) body.sha = sha;\n\nawait this.helpers.httpRequest({\n  method: 'PUT',\n  url: `https://api.github.com/repos/${username}/${repo}/contents/${filename}`,\n  headers: {\n    'Authorization': `token ${token}`,\n    'Content-Type': 'application/json',\n    'User-Agent': 'n8n'\n  },\n  body: body,\n  json: true\n});\n\nconst audioUrl = `https://cdn.jsdelivr.net/gh/${username}/${repo}@main/${filename}`;\nreturn [{ json: { audioUrl: audioUrl } }];"
+        "jsCode": "// Placeholder disabled in favor of native Twilio <Say>\nreturn $input.all();"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -131,7 +216,36 @@
       "main": [
         [
           {
+            "node": "Create Voice Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Voice Session": {
+      "main": [
+        [
+          {
+            "node": "Check Voice Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Voice Session": {
+      "main": [
+        [
+          {
             "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Session Error",
             "type": "main",
             "index": 0
           }
